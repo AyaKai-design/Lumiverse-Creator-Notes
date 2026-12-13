@@ -107,10 +107,12 @@ function extractTextHints(cardEl: Element, layout: 'grid' | 'list' | 'slot'): Ex
       null;
   }
 
-  if (!infoEl) return { name: null, creator: null };
+  const imgAlt = cardEl.querySelector('img')?.getAttribute('alt')?.trim() || null;
+
+  if (!infoEl) return { name: imgAlt, creator: null };
 
   const spans = Array.from(infoEl.children).filter((c) => c.tagName === 'SPAN');
-  const rawName = spans[0]?.textContent?.trim() || null;
+  const rawName = spans[0]?.textContent?.trim() || imgAlt || null;
   let rawCreator = spans[1]?.textContent?.trim() || null;
   if (rawCreator && rawCreator.startsWith('by ')) {
     rawCreator = rawCreator.slice(3).trim() || null;

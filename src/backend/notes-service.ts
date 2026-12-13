@@ -84,7 +84,7 @@ export class NotesService {
           items.push(toIndexItem(char));
         }
         offset += page.data.length;
-        if (page.data.length === 0 || offset >= page.total) {
+        if (page.data.length === 0 || (typeof page.total === 'number' && offset >= page.total)) {
           break;
         }
       }

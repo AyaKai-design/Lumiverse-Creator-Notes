@@ -15,6 +15,7 @@ export interface NotesTabState {
   detail: CharacterNotesDetail | null;
   loading: boolean;
   error: string | null;
+  pendingNameHint: string | null;
   recentIds: readonly string[];
 }
 
@@ -44,6 +45,7 @@ export class CreatorNotesTabView {
     detail: null,
     loading: false,
     error: null,
+    pendingNameHint: null,
     recentIds: [],
   };
 
@@ -181,6 +183,31 @@ export class CreatorNotesTabView {
 
     shell.appendChild(filterRow);
 
+    if (this.state.error) {
+      shell.appendChild(
+        el(
+          'div',
+          { className: 'lcn-banner lcn-banner--error' },
+          el('span', null, this.state.error),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'lcn-btn',
+              onClick: () => this.callbacks.onRefresh(null),
+            },
+            'Retry',
+          ),
+        ),
+      );
+    }
+
+    if (this.state.pendingNameHint && this.state.loading) {
+      shell.appendChild(
+        el('div', { className: 'lcn-status' }, `Loading creator notes for ${this.state.pendingNameHint}...`),
+      );
+    }
+
     if (this.state.detail && this.state.selectedCharacterId) {
       shell.appendChild(
         el(
@@ -222,15 +249,17 @@ export class CreatorNotesTabView {
     });
 
     if (filtered.length === 0) {
-      listWrap.appendChild(
-        el(
-          'div',
-          { className: 'lcn-empty' },
-          this.state.indexItems.length === 0
-            ? 'No characters found.'
-            : 'No characters match your filter.',
-        ),
-      );
+      let emptyText = 'No characters match your filter.';
+      if (this.state.indexItems.length === 0) {
+        if (this.state.loading) {
+          emptyText = 'Loading characters...';
+        } else if (!this.state.hasCharactersPermission) {
+          emptyText = 'Character list unavailable until permission is granted.';
+        } else {
+          emptyText = 'No characters found.';
+        }
+      }
+      listWrap.appendChild(el('div', { className: 'lcn-empty' }, emptyText));
       return;
     }
 

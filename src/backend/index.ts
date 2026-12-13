@@ -54,9 +54,10 @@ export function initCreatorNotesBackend(spindle: SpindleAPI): () => void {
   };
 
   disposers.push(
-    spindle.onFrontendMessage(async (payload, userId, frontendSessionId) => {
+    spindle.onFrontendMessage(async (payload, rawUserId, frontendSessionId) => {
       if (!isFrontendMessage(payload)) return;
       const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+      const userId = typeof rawUserId === 'string' && rawUserId.trim() ? rawUserId.trim() : undefined;
 
       try {
         switch (payload.type) {
@@ -99,7 +100,21 @@ export function initCreatorNotesBackend(spindle: SpindleAPI): () => void {
             frontendSessionId,
           );
         } else {
-          spindle.log.warn(`Creator Notes request failed: ${message}`);
+          spindle.log.warn(`Creator Notes index request failed: ${message}`);
+          sendReply(
+            {
+              type: 'lcn:index',
+              requestId,
+              index: {
+                revision: 0,
+                hasCharactersPermission: service.hasCharactersPermission(),
+                characters: [],
+              },
+              error: message,
+            },
+            userId,
+            frontendSessionId,
+          );
         }
       }
     }),

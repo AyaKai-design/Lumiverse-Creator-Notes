@@ -43,6 +43,7 @@ export type BackendToFrontendMessage =
       type: 'lcn:index';
       requestId?: string;
       index: CreatorNotesIndexPayload;
+      error?: string;
     }
   | {
       type: 'lcn:notes';

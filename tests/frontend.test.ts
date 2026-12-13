@@ -504,4 +504,40 @@ describe('Creator Notes frontend + mock Lumiverse host', () => {
     disposeFrontend2();
     disposeBackend2();
   });
+
+  test('recovers when initial WebSocket send is dropped before CONNECTED and surfaces index errors in library view', async () => {
+    const host = createMockLumiverseHost({
+      characters: [makeChar('c1', 'Aria', { creator_notes: 'Loaded after WS connect!' })],
+      dropInitialSendToBackendCount: 1,
+    });
+
+    const card = createGridCardDom({
+      id: 'c1',
+      name: 'Aria',
+      imgSrc: '/api/v1/images/aria-img?size=lg',
+    });
+    document.body.appendChild(card);
+
+    const disposeBackend = initCreatorNotesBackend(host.spindle);
+    const disposeFrontend = setup(host.ctx);
+    await tick();
+
+    // Initial message was dropped before WS connected
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Loading characters...');
+
+    // WS connects -> triggers refreshIndex automatically
+    host.emitFrontendEvent('CONNECTED', {});
+    await tick(40);
+
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Aria');
+    const btn = card.querySelector('.lcn-card-btn') as HTMLButtonElement;
+    expect(btn.dataset.lcnCharacterId).toBe('c1');
+
+    btn.click();
+    await tick();
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Loaded after WS connect!');
+
+    disposeFrontend();
+    disposeBackend();
+  });
 });

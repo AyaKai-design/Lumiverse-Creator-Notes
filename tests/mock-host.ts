@@ -54,6 +54,7 @@ export interface MockHostOptions {
   omitOnTeardown?: boolean;
   omitDomDecorator?: boolean;
   grantOnRequest?: boolean;
+  dropInitialSendToBackendCount?: number;
 }
 
 export interface MockDrawerTabRecord {
@@ -129,6 +130,7 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
 
   const grantedPerms = new Set<string>(options.permissions ?? ['characters']);
   const uuidGen = makeUuidFactory();
+  let remainingDrops = options.dropInitialSendToBackendCount ?? 0;
 
   const activeChatId: string | null = options.activeChatId ?? null;
   const activeCharacterId: string | null = options.activeCharacterId ?? null;
@@ -414,9 +416,20 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
       };
     },
     sendToBackend(payload: unknown) {
+      if (remainingDrops > 0) {
+        remainingDrops -= 1;
+        return;
+      }
       for (const h of Array.from(backendMsgHandlers)) {
         h(payload, 'user-1', 'session-1');
       }
+    },
+    characters: {
+      async get(id: string) {
+        requirePerm('characters');
+        const found = characters.find((c) => c.id === id);
+        return found ? { ...found } : null;
+      },
     },
     onBackendMessage(handler: (payload: unknown) => void) {
       frontendMsgHandlers.add(handler);
