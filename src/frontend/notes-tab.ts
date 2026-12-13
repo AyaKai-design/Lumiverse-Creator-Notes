@@ -2,15 +2,21 @@ import type { CharacterNoteIndexItem, CharacterNotesDetail } from '../shared/pro
 import { clearChildren, el } from './dom-utils.js';
 import { renderMarkdownToContainer } from './markdown.js';
 
+const LIST_PAGE_STEP = 100;
+
 export interface NotesTabCallbacks {
   onSelectCharacter: (characterId: string) => void;
   onRefresh: (characterId: string | null) => void;
   onRequestPermission: () => void;
+  onSearchQuery?: (query: string) => void;
 }
 
 export interface NotesTabState {
   hasCharactersPermission: boolean;
   indexItems: readonly CharacterNoteIndexItem[];
+  totalCharacters: number;
+  loadingIndex: boolean;
+  searchResults: readonly CharacterNoteIndexItem[] | null;
   selectedCharacterId: string | null;
   detail: CharacterNotesDetail | null;
   loading: boolean;
@@ -34,6 +40,7 @@ export class CreatorNotesTabView {
   private showLibrary = true;
   private searchQuery = '';
   private notesOnlyFilter = false;
+  private renderLimit = LIST_PAGE_STEP;
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
   private copied = false;
   private keyboardInset = 0;
@@ -41,6 +48,9 @@ export class CreatorNotesTabView {
   private state: NotesTabState = {
     hasCharactersPermission: true,
     indexItems: [],
+    totalCharacters: 0,
+    loadingIndex: false,
+    searchResults: null,
     selectedCharacterId: null,
     detail: null,
     loading: false,
@@ -66,15 +76,13 @@ export class CreatorNotesTabView {
 
   setState(patch: Partial<NotesTabState>, options?: { openDetail?: boolean }): void {
     this.state = { ...this.state, ...patch };
-    if (options?.openDetail && this.state.selectedCharacterId) {
+    if (options?.openDetail && (this.state.selectedCharacterId || this.state.pendingNameHint)) {
       this.showLibrary = false;
-    } else if (this.state.selectedCharacterId && this.showLibrary && options?.openDetail !== false) {
-      // Keep current browsing state unless explicitly opening detail
     }
     this.render();
   }
 
-  showCharacterDetail(characterId: string): void {
+  showCharacterDetail(characterId: string | null): void {
     this.showLibrary = false;
     this.state = {
       ...this.state,
@@ -108,7 +116,12 @@ export class CreatorNotesTabView {
     }
   }
 
-  private buildAvatar(id: string, name: string, imageId: string | null, avatarUrl: string | null): HTMLElement {
+  private buildAvatar(
+    id: string,
+    name: string,
+    imageId: string | null,
+    avatarUrl: string | null,
+  ): HTMLElement {
     const initial = (name.trim()[0] ?? '?').toUpperCase();
     const wrap = el('div', { className: 'lcn-avatar' });
     const img = el('img', {
@@ -152,6 +165,8 @@ export class CreatorNotesTabView {
         value: this.searchQuery,
         onInput: (e) => {
           this.searchQuery = (e.target as HTMLInputElement).value;
+          this.renderLimit = LIST_PAGE_STEP;
+          this.callbacks.onSearchQuery?.(this.searchQuery);
           this.renderListItemsOnly(listWrap);
         },
       }),
@@ -164,6 +179,7 @@ export class CreatorNotesTabView {
           title: 'Show only characters that have creator notes',
           onClick: () => {
             this.notesOnlyFilter = !this.notesOnlyFilter;
+            this.renderLimit = LIST_PAGE_STEP;
             this.render();
           },
         },
@@ -202,9 +218,13 @@ export class CreatorNotesTabView {
       );
     }
 
-    if (this.state.pendingNameHint && this.state.loading) {
+    if (this.state.loadingIndex && this.state.totalCharacters > this.state.indexItems.length) {
       shell.appendChild(
-        el('div', { className: 'lcn-status' }, `Loading creator notes for ${this.state.pendingNameHint}...`),
+        el(
+          'div',
+          { className: 'lcn-char-creator' },
+          `Loading characters (${this.state.indexItems.length} / ${this.state.totalCharacters})...`,
+        ),
       );
     }
 
@@ -238,7 +258,10 @@ export class CreatorNotesTabView {
     clearChildren(listWrap);
 
     const query = this.searchQuery.trim().toLowerCase();
-    const filtered = this.state.indexItems.filter((item) => {
+    const sourceItems =
+      query && this.state.searchResults !== null ? this.state.searchResults : this.state.indexItems;
+
+    const filtered = sourceItems.filter((item) => {
       if (this.notesOnlyFilter && !item.hasNotes) return false;
       if (!query) return true;
       return (
@@ -250,8 +273,8 @@ export class CreatorNotesTabView {
 
     if (filtered.length === 0) {
       let emptyText = 'No characters match your filter.';
-      if (this.state.indexItems.length === 0) {
-        if (this.state.loading) {
+      if (this.state.indexItems.length === 0 && !query) {
+        if (this.state.loading || this.state.loadingIndex) {
           emptyText = 'Loading characters...';
         } else if (!this.state.hasCharactersPermission) {
           emptyText = 'Character list unavailable until permission is granted.';
@@ -263,7 +286,8 @@ export class CreatorNotesTabView {
       return;
     }
 
-    for (const item of filtered) {
+    const visible = filtered.slice(0, this.renderLimit);
+    for (const item of visible) {
       const subParts: string[] = [];
       if (item.creator) subParts.push(`by ${item.creator}`);
       if (item.tags.length > 0) subParts.push(item.tags.slice(0, 3).join(', '));
@@ -292,6 +316,24 @@ export class CreatorNotesTabView {
             { className: `lcn-pill${item.hasNotes ? ' is-notes' : ''}` },
             item.hasNotes ? 'Notes' : 'Empty',
           ),
+        ),
+      );
+    }
+
+    if (filtered.length > visible.length) {
+      const remaining = filtered.length - visible.length;
+      listWrap.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'lcn-btn',
+            onClick: () => {
+              this.renderLimit += LIST_PAGE_STEP;
+              this.renderListItemsOnly(listWrap);
+            },
+          },
+          `Show more (${remaining} remaining)`,
         ),
       );
     }
@@ -411,7 +453,8 @@ export class CreatorNotesTabView {
       shell.appendChild(strip);
     }
 
-    const displayName = detail?.name ?? indexItem?.name ?? 'Character';
+    const displayName =
+      detail?.name ?? indexItem?.name ?? this.state.pendingNameHint ?? 'Character';
     const displayCreator = detail?.creator ?? indexItem?.creator ?? '';
     const displayTags = detail?.tags ?? indexItem?.tags ?? [];
     const displayImageId = detail?.imageId ?? indexItem?.imageId ?? null;
@@ -469,7 +512,15 @@ export class CreatorNotesTabView {
 
     const notesCard = el('div', { className: 'lcn-notes-card' });
     if (this.state.loading && !detail) {
-      notesCard.appendChild(el('div', { className: 'lcn-status' }, 'Loading creator notes...'));
+      notesCard.appendChild(
+        el(
+          'div',
+          { className: 'lcn-status' },
+          this.state.pendingNameHint
+            ? `Loading creator notes for ${this.state.pendingNameHint}...`
+            : 'Loading creator notes...',
+        ),
+      );
     } else if (!hasNotes) {
       notesCard.appendChild(
         el('div', { className: 'lcn-empty' }, 'No creator notes provided for this character.'),
@@ -485,7 +536,6 @@ export class CreatorNotesTabView {
   }
 
   render(): void {
-    // Preserve focus & cursor if user is typing in search box during background updates
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     const isTypingSearch =
       active instanceof HTMLInputElement &&
@@ -505,7 +555,7 @@ export class CreatorNotesTabView {
       shell.appendChild(this.renderPermissionBanner());
     }
 
-    if (!this.state.selectedCharacterId || this.showLibrary) {
+    if ((!this.state.selectedCharacterId && !this.state.pendingNameHint) || this.showLibrary) {
       this.renderLibrary(shell);
     } else {
       this.renderDetail(shell);

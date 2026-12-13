@@ -169,6 +169,7 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
   const backendCaps = options.backendCapabilities ?? {
     'uuid-v1': 1,
     'frontend-session-routing-v1': 1,
+    'character-search-v1': 1,
   };
   const frontendCaps = options.frontendCapabilities ?? {
     'frontend-uuid-v1': 1,

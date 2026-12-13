@@ -540,4 +540,54 @@ describe('Creator Notes frontend + mock Lumiverse host', () => {
     disposeFrontend();
     disposeBackend();
   });
+
+  test('handles large libraries (>450 cards) with progressive paging and instant card-click lookup', async () => {
+    const manyChars = Array.from({ length: 450 }, (_, i) =>
+      makeChar(`c-${i}`, `Hero ${i}`, {
+        creator: `Creator ${i}`,
+        image_id: `img-${i}`,
+        creator_notes: `Notes for Hero ${i}`,
+      }),
+    );
+
+    const host = createMockLumiverseHost({ characters: manyChars });
+
+    // Card for character #449 (not in page 0)
+    const card = createGridCardDom({
+      id: 'c-449',
+      name: 'Hero 449',
+      creator: 'Creator 449',
+      imgSrc: '/api/v1/images/img-449?size=lg',
+    });
+    document.body.appendChild(card);
+
+    const disposeBackend = initCreatorNotesBackend(host.spindle);
+    const disposeFrontend = setup(host.ctx);
+
+    // Click immediately before all pages finish
+    await tick(5);
+    const btn = card.querySelector('.lcn-card-btn') as HTMLButtonElement;
+    expect(btn).not.toBeNull();
+    btn.click();
+    await tick(60);
+
+    const tabRoot = host.drawerTabs[0]!.handle.root;
+    expect(tabRoot.textContent).toContain('Hero 449');
+    expect(tabRoot.textContent).toContain('Notes for Hero 449');
+
+    // Wait for remaining pages to finish loading in background
+    await tick(100);
+    const allCharsBtn = Array.from(tabRoot.querySelectorAll('button.lcn-btn')).find(
+      (b) => b.textContent === 'All Characters',
+    ) as HTMLButtonElement;
+    allCharsBtn.click();
+    await tick();
+
+    // Caps rendered list items at 100 with Show more button
+    expect(tabRoot.querySelectorAll('.lcn-list-item')).toHaveLength(100);
+    expect(tabRoot.textContent).toContain('Show more (350 remaining)');
+
+    disposeFrontend();
+    disposeBackend();
+  });
 });

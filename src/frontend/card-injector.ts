@@ -4,6 +4,7 @@ import { createNotesCardIcon } from './dom-utils.js';
 
 export interface CardOpenTarget {
   characterId: string | null;
+  imageId: string | null;
   nameHint: string | null;
   creatorHint: string | null;
 }
@@ -165,6 +166,7 @@ export function createCardInjector(
     slotEl?: Element | null,
   ): { item: CharacterNoteIndexItem | null; target: CardOpenTarget } => {
     const hints = extractTextHints(cardEl, layout);
+    const imgRef = extractImageRef(cardEl);
     const explicitId = getExplicitCharacterId(slotEl ?? cardEl, cardEl);
     if (explicitId) {
       const item = byId.get(explicitId) ?? null;
@@ -172,19 +174,20 @@ export function createCardInjector(
         item,
         target: {
           characterId: explicitId,
+          imageId: imgRef.imageId,
           nameHint: item?.name ?? hints.name,
           creatorHint: item?.creator ?? hints.creator,
         },
       };
     }
 
-    const imgRef = extractImageRef(cardEl);
     if (imgRef.characterId) {
       const item = byId.get(imgRef.characterId) ?? null;
       return {
         item,
         target: {
           characterId: imgRef.characterId,
+          imageId: null,
           nameHint: item?.name ?? hints.name,
           creatorHint: item?.creator ?? hints.creator,
         },
@@ -199,6 +202,7 @@ export function createCardInjector(
           item,
           target: {
             characterId: item.id,
+            imageId: imgRef.imageId,
             nameHint: item.name,
             creatorHint: item.creator,
           },
@@ -218,6 +222,7 @@ export function createCardInjector(
           item: best,
           target: {
             characterId: best.id,
+            imageId: imgRef.imageId,
             nameHint: best.name,
             creatorHint: best.creator,
           },
@@ -239,6 +244,7 @@ export function createCardInjector(
           item,
           target: {
             characterId: item.id,
+            imageId: imgRef.imageId,
             nameHint: item.name,
             creatorHint: item.creator,
           },
@@ -257,6 +263,7 @@ export function createCardInjector(
           item,
           target: {
             characterId: item.id,
+            imageId: imgRef.imageId,
             nameHint: item.name,
             creatorHint: item.creator,
           },
@@ -268,6 +275,7 @@ export function createCardInjector(
       item: null,
       target: {
         characterId: null,
+        imageId: imgRef.imageId,
         nameHint: hints.name,
         creatorHint: hints.creator,
       },

@@ -3,7 +3,6 @@ import type {
   BackendToFrontendMessage,
   CharacterNoteIndexItem,
   CharacterNotesDetail,
-  CreatorNotesIndexPayload,
   FrontendToBackendMessage,
 } from '../shared/protocol.js';
 import { createCardInjector, type CardOpenTarget } from './card-injector.js';
@@ -12,6 +11,7 @@ import { CreatorNotesTabView } from './notes-tab.js';
 import { CREATOR_NOTES_CSS } from './styles.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const INDEX_PAGE_SIZE = 200;
 const MAX_RECENT = 6;
 
 interface PendingRequest {
@@ -46,11 +46,34 @@ function coerceDetailFromHostCharacter(raw: unknown, fallbackId: string): Charac
   };
 }
 
+function detailToIndexItem(detail: CharacterNotesDetail): CharacterNoteIndexItem {
+  const trimmed = detail.creatorNotes.trim();
+  return {
+    id: detail.id,
+    name: detail.name,
+    creator: detail.creator,
+    tags: [...detail.tags],
+    imageId: detail.imageId,
+    avatarUrl: detail.avatarUrl,
+    hasNotes: trimmed.length > 0,
+    notesLength: trimmed.length,
+    updatedAt: detail.updatedAt,
+  };
+}
+
 function matchTargetInIndex(
   target: CardOpenTarget,
   items: readonly CharacterNoteIndexItem[],
 ): string | null {
   if (target.characterId) return target.characterId;
+  if (target.imageId) {
+    const byImg = items.filter((item) => item.imageId === target.imageId);
+    if (byImg.length === 1) return byImg[0]!.id;
+    if (byImg.length > 1 && target.nameHint) {
+      const exactImg = byImg.find((item) => item.name === target.nameHint);
+      if (exactImg) return exactImg.id;
+    }
+  }
   if (!target.nameHint) return null;
 
   const nameLower = target.nameHint.toLowerCase();
@@ -85,15 +108,19 @@ export function initCreatorNotesFrontend(
   const retryTimers = new Set<ReturnType<typeof setTimeout>>();
 
   let indexItems: CharacterNoteIndexItem[] = [];
+  let indexById = new Map<string, CharacterNoteIndexItem>();
+  let totalCharacters = 0;
+  let loadingIndex = false;
   let hasCharactersPermission = true;
-  let hasReceivedIndex = false;
-  let latestRevision = 0;
+  let hasReceivedFirstPage = false;
   let selectedCharacterId: string | null = null;
   let pendingOpenTarget: CardOpenTarget | null = null;
   let recentIds: string[] = [];
+  let searchResults: CharacterNoteIndexItem[] | null = null;
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeLoadSerial = 0;
   let activeIndexSerial = 0;
-  let refreshInFlight: Promise<void> | null = null;
+  let activeSearchSerial = 0;
 
   const clearRetryTimers = (): void => {
     for (const timer of retryTimers) {
@@ -104,6 +131,10 @@ export function initCreatorNotesFrontend(
 
   disposers.add(() => {
     clearRetryTimers();
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     for (const req of pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error('Creator Notes unloaded.'));
@@ -163,6 +194,17 @@ export function initCreatorNotesFrontend(
     recentIds = [characterId, ...recentIds.filter((id) => id !== characterId)].slice(0, MAX_RECENT);
   };
 
+  const upsertIndexItem = (item: CharacterNoteIndexItem): void => {
+    const existing = indexById.get(item.id);
+    indexById.set(item.id, item);
+    if (existing) {
+      indexItems = indexItems.map((entry) => (entry.id === item.id ? item : entry));
+    } else {
+      indexItems = [...indexItems, item];
+    }
+    cardInjector.updateIndex(indexItems);
+  };
+
   const syncView = (options?: {
     openDetail?: boolean;
     loading?: boolean;
@@ -174,6 +216,9 @@ export function initCreatorNotesFrontend(
       {
         hasCharactersPermission,
         indexItems,
+        totalCharacters,
+        loadingIndex,
+        searchResults,
         selectedCharacterId,
         detail,
         loading: options?.loading ?? false,
@@ -185,7 +230,9 @@ export function initCreatorNotesFrontend(
     );
   };
 
-  const tryHostCharacterFallback = async (characterId: string): Promise<CharacterNotesDetail | null> => {
+  const tryHostCharacterFallback = async (
+    characterId: string,
+  ): Promise<CharacterNotesDetail | null> => {
     if (!ctx.characters || typeof ctx.characters.get !== 'function') return null;
     try {
       const raw = await ctx.characters.get(characterId);
@@ -234,6 +281,7 @@ export function initCreatorNotesFrontend(
           }
           if (fallbackDetail) {
             notesCache.set(cleanId, fallbackDetail);
+            upsertIndexItem(detailToIndexItem(fallbackDetail));
             syncView({ openDetail: true, loading: false, error: null });
             return;
           }
@@ -248,6 +296,7 @@ export function initCreatorNotesFrontend(
           }
           if (fallbackDetail) {
             notesCache.set(cleanId, fallbackDetail);
+            upsertIndexItem(detailToIndexItem(fallbackDetail));
             syncView({ openDetail: true, loading: false, error: null });
             return;
           }
@@ -260,6 +309,7 @@ export function initCreatorNotesFrontend(
         }
         hasCharactersPermission = true;
         notesCache.set(cleanId, reply.detail);
+        upsertIndexItem(detailToIndexItem(reply.detail));
         syncView({ openDetail: true, loading: false, error: null });
       }
     } catch (error) {
@@ -272,6 +322,7 @@ export function initCreatorNotesFrontend(
       }
       if (fallbackDetail) {
         notesCache.set(cleanId, fallbackDetail);
+        upsertIndexItem(detailToIndexItem(fallbackDetail));
         syncView({ openDetail: true, loading: false, error: null });
         return;
       }
@@ -283,88 +334,192 @@ export function initCreatorNotesFrontend(
     }
   };
 
-  const applyIndex = (
-    payload: CreatorNotesIndexPayload,
-    force = false,
-    errorMsg?: string,
-  ): void => {
+  const findAndOpenCharacterNotes = async (target: CardOpenTarget): Promise<void> => {
     if (disposers.isDisposed) return;
-    if (!force && payload.revision > 0 && payload.revision < latestRevision) return;
-    if (payload.revision > 0) {
-      latestRevision = payload.revision;
-    }
-    hasReceivedIndex = true;
-    clearRetryTimers();
-    hasCharactersPermission = payload.hasCharactersPermission;
-    indexItems = payload.characters;
-    cardInjector.updateIndex(indexItems);
 
-    if (pendingOpenTarget && hasCharactersPermission) {
-      const target = pendingOpenTarget;
-      const resolvedId = matchTargetInIndex(target, indexItems);
-      if (resolvedId) {
-        void openCharacterNotes(resolvedId, { activateTab: false });
-        return;
+    pendingOpenTarget = target;
+    selectedCharacterId = null;
+    tabView.showCharacterDetail(null);
+    drawerTab.activate();
+    syncView({ openDetail: true, loading: true, error: null });
+
+    const loadSerial = ++activeLoadSerial;
+    try {
+      const reply = await sendRequest((requestId) => ({
+        type: 'lcn:find_and_open_notes',
+        requestId,
+        characterId: target.characterId,
+        imageId: target.imageId,
+        nameHint: target.nameHint,
+        creatorHint: target.creatorHint,
+      }));
+      if (disposers.isDisposed || loadSerial !== activeLoadSerial) return;
+
+      if (reply.type === 'lcn:notes') {
+        if (reply.missingPermission) {
+          pendingOpenTarget = null;
+          hasCharactersPermission = false;
+          syncView({ openDetail: true, loading: false, error: null });
+          return;
+        }
+        if (!reply.ok || !reply.detail) {
+          pendingOpenTarget = null;
+          syncView({
+            openDetail: true,
+            loading: false,
+            error: reply.error ?? 'Could not load creator notes.',
+          });
+          return;
+        }
+        pendingOpenTarget = null;
+        hasCharactersPermission = true;
+        selectedCharacterId = reply.detail.id;
+        notesCache.set(reply.detail.id, reply.detail);
+        upsertIndexItem(detailToIndexItem(reply.detail));
+        recordRecent(reply.detail.id);
+        tabView.showCharacterDetail(reply.detail.id);
+        syncView({ openDetail: true, loading: false, error: null });
       }
+    } catch (error) {
+      if (disposers.isDisposed || loadSerial !== activeLoadSerial) return;
       pendingOpenTarget = null;
       syncView({
+        openDetail: true,
         loading: false,
-        error:
-          errorMsg ??
-          (target.nameHint
-            ? `Could not locate "${target.nameHint}" in the character library.`
-            : 'Could not identify the selected character.'),
+        error: error instanceof Error ? error.message : String(error),
       });
-      return;
     }
-
-    syncView({ loading: false, error: errorMsg ?? null });
   };
 
   const refreshIndex = async (options?: { force?: boolean }): Promise<void> => {
     if (disposers.isDisposed) return;
-    if (refreshInFlight && !options?.force) return refreshInFlight;
+    if (loadingIndex && !options?.force) return;
+
+    const indexSerial = ++activeIndexSerial;
+    loadingIndex = true;
+    const accumulated: CharacterNoteIndexItem[] = [];
+    const accumulatedMap = new Map<string, CharacterNoteIndexItem>();
 
     if (indexItems.length === 0) {
       syncView({ loading: true, error: null });
+    } else {
+      syncView({ error: null });
     }
 
-    const indexSerial = ++activeIndexSerial;
-    const task = (async () => {
-      try {
+    try {
+      let offset = 0;
+
+      while (!disposers.isDisposed && indexSerial === activeIndexSerial) {
         const reply = await sendRequest((requestId) => ({
-          type: 'lcn:get_index',
+          type: 'lcn:get_index_page',
           requestId,
+          offset,
+          limit: INDEX_PAGE_SIZE,
         }));
         if (disposers.isDisposed || indexSerial !== activeIndexSerial) return;
-        if (reply.type === 'lcn:index') {
-          applyIndex(reply.index, true, reply.error);
-        }
-      } catch (error) {
-        if (disposers.isDisposed || indexSerial !== activeIndexSerial) return;
-        const message = error instanceof Error ? error.message : String(error);
-        if (pendingOpenTarget) {
-          const targetName = pendingOpenTarget.nameHint;
-          pendingOpenTarget = null;
-          syncView({
-            loading: false,
-            error: targetName ? `Failed to load "${targetName}": ${message}` : message,
-          });
-        } else {
-          syncView({
-            loading: false,
-            error: message,
-          });
-        }
-      } finally {
-        if (indexSerial === activeIndexSerial) {
-          refreshInFlight = null;
-        }
-      }
-    })();
 
-    refreshInFlight = task;
-    return task;
+        if (reply.type !== 'lcn:index_page') break;
+
+        hasReceivedFirstPage = true;
+        clearRetryTimers();
+        hasCharactersPermission = reply.page.hasCharactersPermission;
+        totalCharacters = reply.page.total;
+
+        if (reply.error) {
+          loadingIndex = false;
+          syncView({ loading: false, error: reply.error });
+          return;
+        }
+
+        if (!hasCharactersPermission) {
+          indexItems = [];
+          indexById = new Map();
+          totalCharacters = 0;
+          loadingIndex = false;
+          cardInjector.updateIndex(indexItems);
+          syncView({ loading: false, error: null });
+          return;
+        }
+
+        for (const item of reply.page.characters) {
+          if (!accumulatedMap.has(item.id)) {
+            accumulatedMap.set(item.id, item);
+            accumulated.push(item);
+          }
+        }
+
+        // Update progressively so the UI & card injector never wait for huge libraries
+        indexItems = [...accumulated];
+        indexById = new Map(accumulatedMap);
+        cardInjector.updateIndex(indexItems);
+
+        if (!reply.page.hasMore || reply.page.characters.length === 0) {
+          break;
+        }
+
+        syncView({ loading: false, error: null });
+        offset += reply.page.characters.length;
+
+        // Yield briefly between pages so card click requests take priority
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      if (disposers.isDisposed || indexSerial !== activeIndexSerial) return;
+      loadingIndex = false;
+      syncView({ loading: false, error: null });
+    } catch (error) {
+      if (disposers.isDisposed || indexSerial !== activeIndexSerial) return;
+      loadingIndex = false;
+      syncView({
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const handleSearchQuery = (query: string): void => {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+
+    const trimmed = query.trim();
+    if (!trimmed) {
+      activeSearchSerial += 1;
+      searchResults = null;
+      syncView();
+      return;
+    }
+
+    // If the full library is already loaded, local filtering handles everything
+    if (!loadingIndex && indexItems.length >= totalCharacters && hasReceivedFirstPage) {
+      searchResults = null;
+      return;
+    }
+
+    const searchSerial = ++activeSearchSerial;
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      void (async () => {
+        try {
+          const reply = await sendRequest((requestId) => ({
+            type: 'lcn:search_characters',
+            requestId,
+            query: trimmed,
+          }));
+          if (disposers.isDisposed || searchSerial !== activeSearchSerial) return;
+          if (reply.type === 'lcn:search_results' && reply.characters.length > 0) {
+            searchResults = reply.characters;
+            for (const item of reply.characters) {
+              upsertIndexItem(item);
+            }
+            syncView();
+          }
+        } catch {
+          // Local filtering remains active on search fallback failure
+        }
+      })();
+    }, 200);
   };
 
   const handleRequestPermission = async (): Promise<void> => {
@@ -372,7 +527,7 @@ export function initCreatorNotesFrontend(
       await ctx.permissions.request(['characters'], {
         reason: 'Creator Notes needs access to read your character cards and display their creator notes.',
       });
-      await refreshIndex();
+      await refreshIndex({ force: true });
       if (selectedCharacterId) {
         await openCharacterNotes(selectedCharacterId, { forceRefresh: true, activateTab: false });
       }
@@ -399,6 +554,7 @@ export function initCreatorNotesFrontend(
     onRequestPermission: () => {
       void handleRequestPermission();
     },
+    onSearchQuery: handleSearchQuery,
   });
   disposers.add(() => tabView.destroy());
 
@@ -409,11 +565,8 @@ export function initCreatorNotesFrontend(
         void openCharacterNotes(resolvedId, { activateTab: true });
         return;
       }
-      pendingOpenTarget = target;
-      selectedCharacterId = null;
-      drawerTab.activate();
-      syncView({ loading: true, error: null });
-      void refreshIndex({ force: true });
+      // Fast O(1) targeted lookup when full library isn't loaded yet
+      void findAndOpenCharacterNotes(target);
     },
   });
   disposers.add(() => cardInjector.destroy());
@@ -430,7 +583,7 @@ export function initCreatorNotesFrontend(
       if (typeof ctx.ui.events.onDrawerChange === 'function') {
         disposers.add(
           ctx.ui.events.onDrawerChange((state) => {
-            if (state.open && state.tabId === drawerTab.tabId && !hasReceivedIndex) {
+            if (state.open && state.tabId === drawerTab.tabId && !hasReceivedFirstPage) {
               void refreshIndex({ force: true });
             }
           }),
@@ -443,7 +596,7 @@ export function initCreatorNotesFrontend(
 
   disposers.add(
     drawerTab.onActivate(() => {
-      if (!hasReceivedIndex || indexItems.length === 0) {
+      if (!hasReceivedFirstPage || (!loadingIndex && indexItems.length === 0)) {
         void refreshIndex({ force: true });
       }
     }),
@@ -451,7 +604,7 @@ export function initCreatorNotesFrontend(
 
   disposers.add(
     ctx.events.on('CONNECTED', () => {
-      if (!hasReceivedIndex) {
+      if (!hasReceivedFirstPage) {
         void refreshIndex({ force: true });
       }
     }),
@@ -470,10 +623,12 @@ export function initCreatorNotesFrontend(
         }
       }
 
-      if (payload.type === 'lcn:index' && !payload.requestId) {
-        applyIndex(payload.index, false, payload.error);
+      if (payload.type === 'lcn:index_invalidated') {
+        hasCharactersPermission = payload.hasCharactersPermission;
+        void refreshIndex({ force: true });
       } else if (payload.type === 'lcn:character_updated') {
         notesCache.set(payload.detail.id, payload.detail);
+        upsertIndexItem(detailToIndexItem(payload.detail));
         if (selectedCharacterId === payload.detail.id) {
           syncView({ openDetail: true });
         }
@@ -496,9 +651,13 @@ export function initCreatorNotesFrontend(
     ctx.events.on('USER_LOGGED_OUT', () => {
       notesCache.clear();
       indexItems = [];
-      hasReceivedIndex = false;
+      indexById = new Map();
+      totalCharacters = 0;
+      loadingIndex = false;
+      hasReceivedFirstPage = false;
       selectedCharacterId = null;
       pendingOpenTarget = null;
+      searchResults = null;
       recentIds = [];
       cardInjector.updateIndex([]);
       syncView({ loading: false, error: null });
@@ -521,11 +680,10 @@ export function initCreatorNotesFrontend(
 
   void refreshIndex();
 
-  // Retry initial fetch briefly in case WebSocket or backend worker was still starting during setup()
   for (const delayMs of [750, 2500]) {
     const timer = setTimeout(() => {
       retryTimers.delete(timer);
-      if (!disposers.isDisposed && !hasReceivedIndex) {
+      if (!disposers.isDisposed && !hasReceivedFirstPage) {
         void refreshIndex({ force: true });
       }
     }, delayMs);

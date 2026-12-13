@@ -2,10 +2,10 @@ import type { CharacterDTO, SpindleAPI } from 'lumiverse-spindle-types';
 import type {
   CharacterNoteIndexItem,
   CharacterNotesDetail,
-  CreatorNotesIndexPayload,
+  CreatorNotesIndexPagePayload,
 } from '../shared/protocol.js';
 
-const PAGE_SIZE = 200;
+const DEFAULT_PAGE_SIZE = 200;
 
 export function isPermissionDeniedError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith('PERMISSION_DENIED:');
@@ -47,6 +47,49 @@ export interface NotesLookupResult {
   error?: string;
 }
 
+export interface FindNotesHints {
+  characterId?: string | null;
+  imageId?: string | null;
+  nameHint?: string | null;
+  creatorHint?: string | null;
+}
+
+function scoreCharacterMatch(char: CharacterDTO, hints: FindNotesHints): number {
+  let score = 0;
+  if (hints.imageId && char.image_id === hints.imageId) {
+    score += 50;
+  }
+  if (hints.nameHint) {
+    if (char.name === hints.nameHint) score += 20;
+    else if (char.name.toLowerCase() === hints.nameHint.toLowerCase()) score += 12;
+  }
+  if (hints.creatorHint) {
+    if (char.creator === hints.creatorHint) score += 10;
+    else if ((char.creator || '').toLowerCase() === hints.creatorHint.toLowerCase()) score += 6;
+  }
+  return score;
+}
+
+function pickBestCharacter(
+  candidates: readonly CharacterDTO[],
+  hints: FindNotesHints,
+): CharacterDTO | null {
+  let best: CharacterDTO | null = null;
+  let bestScore = 0;
+  for (const char of candidates) {
+    const score = scoreCharacterMatch(char, hints);
+    if (score > bestScore) {
+      best = char;
+      bestScore = score;
+    }
+  }
+  // Require at least an imageId match or name match
+  if (best && (bestScore >= 12 || (hints.imageId && best.image_id === hints.imageId))) {
+    return best;
+  }
+  return null;
+}
+
 export class NotesService {
   private revision = 0;
 
@@ -61,47 +104,77 @@ export class NotesService {
     return this.spindle.permissions.has('characters');
   }
 
-  async getIndex(userId?: string): Promise<CreatorNotesIndexPayload> {
+  supportsCharacterSearch(): boolean {
+    return (this.spindle.host?.capabilities?.['character-search-v1'] ?? 0) >= 1;
+  }
+
+  async getIndexPage(
+    offset = 0,
+    limit = DEFAULT_PAGE_SIZE,
+    userId?: string,
+  ): Promise<CreatorNotesIndexPagePayload> {
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const safeLimit = Math.min(DEFAULT_PAGE_SIZE, Math.max(1, Math.floor(limit)));
+
     if (!this.hasCharactersPermission()) {
       return {
         revision: this.nextRevision(),
+        offset: safeOffset,
+        total: 0,
+        hasMore: false,
         hasCharactersPermission: false,
         characters: [],
       };
     }
 
     try {
-      const items: CharacterNoteIndexItem[] = [];
-      let offset = 0;
-
-      while (true) {
-        const page = await this.spindle.characters.list({
-          limit: PAGE_SIZE,
-          offset,
-          userId,
-        });
-        for (const char of page.data) {
-          items.push(toIndexItem(char));
-        }
-        offset += page.data.length;
-        if (page.data.length === 0 || (typeof page.total === 'number' && offset >= page.total)) {
-          break;
-        }
-      }
+      const page = await this.spindle.characters.list({
+        limit: safeLimit,
+        offset: safeOffset,
+        userId,
+      });
+      const total = typeof page.total === 'number' ? page.total : safeOffset + page.data.length;
+      const nextOffset = safeOffset + page.data.length;
+      const hasMore = page.data.length > 0 && nextOffset < total;
 
       return {
         revision: this.nextRevision(),
+        offset: safeOffset,
+        total,
+        hasMore,
         hasCharactersPermission: true,
-        characters: items,
+        characters: page.data.map(toIndexItem),
       };
     } catch (error) {
       if (isPermissionDeniedError(error)) {
         return {
           revision: this.nextRevision(),
+          offset: safeOffset,
+          total: 0,
+          hasMore: false,
           hasCharactersPermission: false,
           characters: [],
         };
       }
+      throw error;
+    }
+  }
+
+  async searchCharacters(query: string, userId?: string): Promise<CharacterNoteIndexItem[]> {
+    const cleanQuery = query.trim();
+    if (!cleanQuery || !this.hasCharactersPermission() || !this.supportsCharacterSearch()) {
+      return [];
+    }
+
+    try {
+      const res = await this.spindle.characters.list({
+        search: cleanQuery,
+        limit: 100,
+        userId,
+      });
+      return res.data.map(toIndexItem);
+    } catch (error) {
+      if (isPermissionDeniedError(error)) return [];
       throw error;
     }
   }
@@ -128,6 +201,88 @@ export class NotesService {
       return {
         ok: true,
         detail: toNotesDetail(char),
+      };
+    } catch (error) {
+      if (isPermissionDeniedError(error)) {
+        return {
+          ok: false,
+          missingPermission: true,
+          error: 'Grant the "characters" permission to view creator notes.',
+        };
+      }
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async findAndGetNotes(hints: FindNotesHints, userId?: string): Promise<NotesLookupResult> {
+    if (!this.hasCharactersPermission()) {
+      return {
+        ok: false,
+        missingPermission: true,
+        error: 'Grant the "characters" permission to view creator notes.',
+      };
+    }
+
+    if (hints.characterId && hints.characterId.trim()) {
+      return this.getNotes(hints.characterId, userId);
+    }
+
+    try {
+      // Fast path: host-indexed search by character name (O(1) query regardless of library size)
+      if (hints.nameHint && hints.nameHint.trim() && this.supportsCharacterSearch()) {
+        const res = await this.spindle.characters.list({
+          search: hints.nameHint.trim(),
+          limit: DEFAULT_PAGE_SIZE,
+          userId,
+        });
+        const match = pickBestCharacter(res.data, hints);
+        if (match) {
+          return { ok: true, detail: toNotesDetail(match) };
+        }
+      }
+
+      // Fallback: scan pages stopping as soon as an exact match is found
+      let offset = 0;
+      let bestFallback: CharacterDTO | null = null;
+      let bestFallbackScore = 0;
+
+      while (true) {
+        const page = await this.spindle.characters.list({
+          limit: DEFAULT_PAGE_SIZE,
+          offset,
+          userId,
+        });
+        for (const char of page.data) {
+          const score = scoreCharacterMatch(char, hints);
+          if (score >= 70 || (hints.imageId && char.image_id === hints.imageId && !hints.nameHint)) {
+            return { ok: true, detail: toNotesDetail(char) };
+          }
+          if (score > bestFallbackScore) {
+            bestFallback = char;
+            bestFallbackScore = score;
+          }
+        }
+        offset += page.data.length;
+        if (
+          page.data.length === 0 ||
+          (typeof page.total === 'number' && offset >= page.total)
+        ) {
+          break;
+        }
+      }
+
+      if (bestFallback && bestFallbackScore >= 12) {
+        return { ok: true, detail: toNotesDetail(bestFallback) };
+      }
+
+      return {
+        ok: false,
+        error: hints.nameHint
+          ? `Could not locate "${hints.nameHint}" in the character library.`
+          : 'Character not found.',
       };
     } catch (error) {
       if (isPermissionDeniedError(error)) {

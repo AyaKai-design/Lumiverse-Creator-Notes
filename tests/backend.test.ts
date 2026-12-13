@@ -33,10 +33,11 @@ function tick(ms = 20): Promise<void> {
 }
 
 describe('Creator Notes backend', () => {
-  test('paginates across >200 characters and reports hasNotes accurately', async () => {
-    const manyChars = Array.from({ length: 245 }, (_, i) =>
+  test('serves paginated index pages for large libraries and fast O(1) findAndGetNotes lookup', async () => {
+    const manyChars = Array.from({ length: 520 }, (_, i) =>
       makeChar(`c-${i}`, `Character ${i}`, {
         creator: `Author ${i}`,
+        image_id: `img-${i}`,
         creator_notes: i % 2 === 0 ? `Notes for ${i}` : '   ',
         tags: ['tag1'],
       }),
@@ -45,12 +46,27 @@ describe('Creator Notes backend', () => {
     const host = createMockLumiverseHost({ characters: manyChars });
     const service = new NotesService(host.spindle);
 
-    const index = await service.getIndex('user-1');
-    expect(index.hasCharactersPermission).toBe(true);
-    expect(index.characters).toHaveLength(245);
-    expect(index.characters[0]!.hasNotes).toBe(true);
-    expect(index.characters[1]!.hasNotes).toBe(false);
-    expect(index.characters[244]!.id).toBe('c-244');
+    const page0 = await service.getIndexPage(0, 200, 'user-1');
+    expect(page0.hasCharactersPermission).toBe(true);
+    expect(page0.total).toBe(520);
+    expect(page0.hasMore).toBe(true);
+    expect(page0.characters).toHaveLength(200);
+    expect(page0.characters[0]!.hasNotes).toBe(true);
+    expect(page0.characters[1]!.hasNotes).toBe(false);
+
+    const page2 = await service.getIndexPage(400, 200, 'user-1');
+    expect(page2.hasMore).toBe(false);
+    expect(page2.characters).toHaveLength(120);
+    expect(page2.characters[119]!.id).toBe('c-519');
+
+    // Fast lookup via character-search-v1 even for character #518
+    const found = await service.findAndGetNotes(
+      { imageId: 'img-518', nameHint: 'Character 518', creatorHint: 'Author 518' },
+      'user-1',
+    );
+    expect(found.ok).toBe(true);
+    expect(found.detail?.id).toBe('c-518');
+    expect(found.detail?.creatorNotes).toBe('Notes for 518');
   });
 
   test('returns missingPermission when characters permission is revoked and handles live grant', async () => {
@@ -79,11 +95,13 @@ describe('Creator Notes backend', () => {
     host.grantPermissions(['characters']);
     await tick();
 
-    const pushedIndex = received.find(
-      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'lcn:index',
-    ) as { type: string; index: { hasCharactersPermission: boolean; characters: unknown[] } } | undefined;
-    expect(pushedIndex?.index.hasCharactersPermission).toBe(true);
-    expect(pushedIndex?.index.characters).toHaveLength(1);
+    const invalidated = received.find(
+      (m) =>
+        typeof m === 'object' &&
+        m !== null &&
+        (m as { type?: string }).type === 'lcn:index_invalidated',
+    ) as { type: string; hasCharactersPermission: boolean } | undefined;
+    expect(invalidated?.hasCharactersPermission).toBe(true);
 
     dispose();
   });
