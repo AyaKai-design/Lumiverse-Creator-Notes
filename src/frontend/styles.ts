@@ -56,14 +56,25 @@ export const CREATOR_NOTES_CSS = `
   border: 1px solid var(--lumiverse-border, rgba(255, 255, 255, 0.16));
 }
 
-[data-lcn-card]:hover .lcn-card-btn,
-[data-lcn-card]:focus-within .lcn-card-btn,
-.lcn-card-btn:focus-visible {
-  opacity: 1;
+@media (hover: hover) {
+  [data-lcn-card]:hover .lcn-card-btn,
+  [data-lcn-card]:focus-within .lcn-card-btn {
+    opacity: 1;
+  }
+
+  [data-lcn-card]:hover .lcn-card-btn.is-empty-notes,
+  [data-lcn-card]:focus-within .lcn-card-btn.is-empty-notes {
+    opacity: 0.72;
+  }
 }
 
-[data-lcn-card]:hover .lcn-card-btn.is-empty-notes,
-[data-lcn-card]:focus-within .lcn-card-btn.is-empty-notes {
+[data-lcn-card][data-lcn-touch-revealed="true"] .lcn-card-btn,
+.lcn-card-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+[data-lcn-card][data-lcn-touch-revealed="true"] .lcn-card-btn.is-empty-notes {
   opacity: 0.72;
 }
 
@@ -93,10 +104,7 @@ export const CREATOR_NOTES_CSS = `
 
 @media (hover: none) {
   .lcn-card-btn {
-    opacity: 0.88;
-  }
-  .lcn-card-btn.is-empty-notes {
-    opacity: 0.56;
+    pointer-events: none;
   }
 }
 

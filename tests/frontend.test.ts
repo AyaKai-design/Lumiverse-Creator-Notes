@@ -590,4 +590,65 @@ describe('Creator Notes frontend + mock Lumiverse host', () => {
     disposeFrontend();
     disposeBackend();
   });
+
+  test('only reveals touch card button after press-and-hold and suppresses accidental card open on release', async () => {
+    const host = createMockLumiverseHost({
+      characters: [makeChar('c1', 'Lyra', { creator_notes: 'Touch notes' })],
+    });
+
+    let cardOpenedCount = 0;
+    const card = createGridCardDom({
+      id: 'c1',
+      name: 'Lyra',
+      imgSrc: '/api/v1/characters/c1/avatar?size=lg',
+      onCardClick: () => {
+        cardOpenedCount += 1;
+      },
+    });
+    const outside = document.createElement('div');
+    document.body.append(card, outside);
+
+    const disposeBackend = initCreatorNotesBackend(host.spindle);
+    const disposeFrontend = setup(host.ctx);
+    await tick();
+
+    // CSS must not force buttons visible under @media (hover: none)
+    expect(host.injectedStyles[0]).not.toContain('opacity: 0.88');
+
+    const makeTouchEvent = (type: string, clientX: number, clientY: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+        touches: Array<{ clientX: number; clientY: number }>;
+      };
+      ev.touches = type === 'touchend' ? [] : [{ clientX, clientY }];
+      return ev;
+    };
+
+    // Quick tap should NOT reveal
+    card.dispatchEvent(makeTouchEvent('touchstart', 50, 50));
+    await tick(100);
+    card.dispatchEvent(makeTouchEvent('touchend', 50, 50));
+    expect(card.getAttribute('data-lcn-touch-revealed')).toBeNull();
+
+    // Drag/scroll (>10px) should NOT reveal
+    card.dispatchEvent(makeTouchEvent('touchstart', 50, 50));
+    card.dispatchEvent(makeTouchEvent('touchmove', 50, 80));
+    await tick(700);
+    expect(card.getAttribute('data-lcn-touch-revealed')).toBeNull();
+
+    // Press-and-hold (~650ms) reveals button and suppresses release click on card
+    card.dispatchEvent(makeTouchEvent('touchstart', 50, 50));
+    await tick(700);
+    expect(card.getAttribute('data-lcn-touch-revealed')).toBe('true');
+
+    card.dispatchEvent(makeTouchEvent('touchend', 50, 50));
+    card.click();
+    expect(cardOpenedCount).toBe(0);
+
+    // Tapping outside clears revealed state
+    outside.dispatchEvent(makeTouchEvent('touchstart', 200, 200));
+    expect(card.getAttribute('data-lcn-touch-revealed')).toBeNull();
+
+    disposeFrontend();
+    disposeBackend();
+  });
 });

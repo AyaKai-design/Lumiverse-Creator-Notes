@@ -21,9 +21,12 @@ export interface CardInjectorController {
 
 const BUTTON_CLASS = 'lcn-card-btn';
 const CARD_ATTR = 'data-lcn-card';
+const TOUCH_REVEALED_ATTR = 'data-lcn-touch-revealed';
 const CARD_LAYOUT_GRID = 'grid';
 const CARD_LAYOUT_LIST = 'list';
 const CARD_LAYOUT_SLOT = 'slot';
+const LONG_PRESS_MS = 650;
+const TOUCH_MOVE_TOLERANCE_PX = 10;
 
 const EDIT_BUTTON_SELECTOR = 'button[title="Edit character"]';
 const FAV_BUTTON_SELECTOR = 'button[title="Add to favorites"], button[title="Remove from favorites"]';
@@ -150,6 +153,146 @@ export function createCardInjector(
 
   const injectedButtons = new Set<HTMLButtonElement>();
   const markedCards = new Set<Element>();
+  const touchListenerCleanups = new Map<Element, () => void>();
+  let activeRevealedCard: Element | null = null;
+  let activeHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  let documentDismissCleanup: (() => void) | null = null;
+
+  const clearHoldTimer = (): void => {
+    if (activeHoldTimer !== null) {
+      clearTimeout(activeHoldTimer);
+      activeHoldTimer = null;
+    }
+  };
+
+  const clearRevealedCard = (): void => {
+    if (activeRevealedCard) {
+      try {
+        activeRevealedCard.removeAttribute(TOUCH_REVEALED_ATTR);
+      } catch {
+        // Ignore attribute cleanup errors
+      }
+      activeRevealedCard = null;
+    }
+  };
+
+  const revealCardForTouch = (cardEl: Element): void => {
+    if (disposed || !cardEl.isConnected) return;
+    if (activeRevealedCard && activeRevealedCard !== cardEl) {
+      clearRevealedCard();
+    }
+    cardEl.setAttribute(TOUCH_REVEALED_ATTR, 'true');
+    activeRevealedCard = cardEl;
+  };
+
+  const attachTouchLongPress = (cardEl: Element): void => {
+    if (touchListenerCleanups.has(cardEl)) return;
+
+    let startX = 0;
+    let startY = 0;
+    let holdFired = false;
+    let suppressNextClick = false;
+    let suppressResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cancelPendingHold = (): void => {
+      clearHoldTimer();
+    };
+
+    const onTouchStart = (e: Event): void => {
+      if (disposed) return;
+      const target = e.target;
+      if (target instanceof Element && target.closest(`.${BUTTON_CLASS}`)) {
+        return;
+      }
+      const touchEvent = e as TouchEvent;
+      if (touchEvent.touches && touchEvent.touches.length > 1) {
+        cancelPendingHold();
+        return;
+      }
+      const touch = touchEvent.touches?.[0];
+      if (!touch) return;
+
+      startX = touch.clientX;
+      startY = touch.clientY;
+      holdFired = false;
+      clearHoldTimer();
+      activeHoldTimer = setTimeout(() => {
+        activeHoldTimer = null;
+        holdFired = true;
+        suppressNextClick = true;
+        if (suppressResetTimer !== null) clearTimeout(suppressResetTimer);
+        suppressResetTimer = setTimeout(() => {
+          suppressNextClick = false;
+          suppressResetTimer = null;
+        }, 600);
+        try {
+          navigator.vibrate?.(25);
+        } catch {
+          // Ignore vibration errors
+        }
+        revealCardForTouch(cardEl);
+      }, LONG_PRESS_MS);
+    };
+
+    const onTouchMove = (e: Event): void => {
+      if (activeHoldTimer === null) return;
+      const touchEvent = e as TouchEvent;
+      const touch = touchEvent.touches?.[0];
+      if (!touch) return;
+      const dx = Math.abs(touch.clientX - startX);
+      const dy = Math.abs(touch.clientY - startY);
+      if (dx > TOUCH_MOVE_TOLERANCE_PX || dy > TOUCH_MOVE_TOLERANCE_PX) {
+        cancelPendingHold();
+      }
+    };
+
+    const onTouchEnd = (): void => {
+      cancelPendingHold();
+    };
+
+    const onCardClickCapture = (e: Event): void => {
+      if (!suppressNextClick) return;
+      suppressNextClick = false;
+      if (suppressResetTimer !== null) {
+        clearTimeout(suppressResetTimer);
+        suppressResetTimer = null;
+      }
+      const target = e.target;
+      if (target instanceof Element && target.closest(`.${BUTTON_CLASS}`)) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const onContextMenu = (e: Event): void => {
+      if (holdFired) {
+        holdFired = false;
+        e.preventDefault();
+      }
+    };
+
+    cardEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    cardEl.addEventListener('touchmove', onTouchMove, { passive: true });
+    cardEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    cardEl.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    cardEl.addEventListener('click', onCardClickCapture, true);
+    cardEl.addEventListener('contextmenu', onContextMenu);
+
+    touchListenerCleanups.set(cardEl, () => {
+      if (suppressResetTimer !== null) {
+        clearTimeout(suppressResetTimer);
+        suppressResetTimer = null;
+      }
+      cardEl.removeEventListener('touchstart', onTouchStart);
+      cardEl.removeEventListener('touchmove', onTouchMove);
+      cardEl.removeEventListener('touchend', onTouchEnd);
+      cardEl.removeEventListener('touchcancel', onTouchEnd);
+      cardEl.removeEventListener('click', onCardClickCapture, true);
+      cardEl.removeEventListener('contextmenu', onContextMenu);
+      cardEl.removeAttribute(TOUCH_REVEALED_ATTR);
+    });
+  };
 
   const findDirectChildButton = (container: Element): HTMLButtonElement | null => {
     for (const child of Array.from(container.children)) {
@@ -321,6 +464,7 @@ export function createCardInjector(
     btn.addEventListener('click', (e: MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      clearRevealedCard();
       const resolved = resolveForCard(cardEl, layout, slotEl);
       options.onOpenNotes(resolved.target);
     });
@@ -377,6 +521,7 @@ export function createCardInjector(
       cardEl.setAttribute(CARD_ATTR, attrValue);
       markedCards.add(cardEl);
     }
+    attachTouchLongPress(cardEl);
 
     let btn = findDirectChildButton(parent);
     if (!btn) {
@@ -414,6 +559,7 @@ export function createCardInjector(
       cardEl.setAttribute(CARD_ATTR, CARD_LAYOUT_SLOT);
       markedCards.add(cardEl);
     }
+    attachTouchLongPress(cardEl);
 
     let btn = findDirectChildButton(slotEl);
     if (!btn) {
@@ -435,6 +581,14 @@ export function createCardInjector(
     for (const card of Array.from(markedCards)) {
       if (!card.isConnected) {
         markedCards.delete(card);
+        const cleanup = touchListenerCleanups.get(card);
+        if (cleanup) {
+          cleanup();
+          touchListenerCleanups.delete(card);
+        }
+        if (activeRevealedCard === card) {
+          activeRevealedCard = null;
+        }
       }
     }
 
@@ -456,14 +610,44 @@ export function createCardInjector(
       scheduledHandle = requestAnimationFrame(() => {
         scheduledHandle = null;
         scheduledKind = null;
-        scanNow();
+        if (typeof document !== 'undefined') {
+    const onDocumentTouchStart = (e: Event): void => {
+      if (!activeRevealedCard) return;
+      const target = e.target;
+      if (target instanceof Node && activeRevealedCard.contains(target)) {
+        return;
+      }
+      clearRevealedCard();
+    };
+    document.addEventListener('touchstart', onDocumentTouchStart, { passive: true });
+    documentDismissCleanup = () => {
+      document.removeEventListener('touchstart', onDocumentTouchStart);
+    };
+  }
+
+  scanNow();
       });
     } else {
       scheduledKind = 'timeout';
       scheduledHandle = setTimeout(() => {
         scheduledHandle = null;
         scheduledKind = null;
-        scanNow();
+        if (typeof document !== 'undefined') {
+    const onDocumentTouchStart = (e: Event): void => {
+      if (!activeRevealedCard) return;
+      const target = e.target;
+      if (target instanceof Node && activeRevealedCard.contains(target)) {
+        return;
+      }
+      clearRevealedCard();
+    };
+    document.addEventListener('touchstart', onDocumentTouchStart, { passive: true });
+    documentDismissCleanup = () => {
+      document.removeEventListener('touchstart', onDocumentTouchStart);
+    };
+  }
+
+  scanNow();
       }, 16) as unknown as number;
     }
   };
@@ -506,6 +690,21 @@ export function createCardInjector(
     });
   }
 
+  if (typeof document !== 'undefined') {
+    const onDocumentTouchStart = (e: Event): void => {
+      if (!activeRevealedCard) return;
+      const target = e.target;
+      if (target instanceof Node && activeRevealedCard.contains(target)) {
+        return;
+      }
+      clearRevealedCard();
+    };
+    document.addEventListener('touchstart', onDocumentTouchStart, { passive: true });
+    documentDismissCleanup = () => {
+      document.removeEventListener('touchstart', onDocumentTouchStart);
+    };
+  }
+
   scanNow();
 
   return {
@@ -521,7 +720,22 @@ export function createCardInjector(
           byImageId.set(item.imageId, list);
         }
       }
-      scanNow();
+      if (typeof document !== 'undefined') {
+    const onDocumentTouchStart = (e: Event): void => {
+      if (!activeRevealedCard) return;
+      const target = e.target;
+      if (target instanceof Node && activeRevealedCard.contains(target)) {
+        return;
+      }
+      clearRevealedCard();
+    };
+    document.addEventListener('touchstart', onDocumentTouchStart, { passive: true });
+    documentDismissCleanup = () => {
+      document.removeEventListener('touchstart', onDocumentTouchStart);
+    };
+  }
+
+  scanNow();
     },
 
     scanNow,
@@ -542,6 +756,20 @@ export function createCardInjector(
 
       observer?.disconnect();
       observer = null;
+
+      clearHoldTimer();
+      clearRevealedCard();
+      documentDismissCleanup?.();
+      documentDismissCleanup = null;
+
+      for (const cleanup of touchListenerCleanups.values()) {
+        try {
+          cleanup();
+        } catch {
+          // Ignore touch listener cleanup errors
+        }
+      }
+      touchListenerCleanups.clear();
 
       slotDecorator?.destroy();
       slotDecorator = null;
