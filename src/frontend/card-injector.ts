@@ -1,0 +1,558 @@
+import type { SpindleDomDecoratorHandle, SpindleFrontendContext } from 'lumiverse-spindle-types';
+import type { CharacterNoteIndexItem } from '../shared/protocol.js';
+import { createNotesCardIcon } from './dom-utils.js';
+
+export interface CardOpenTarget {
+  characterId: string | null;
+  nameHint: string | null;
+  creatorHint: string | null;
+}
+
+export interface CardInjectorOptions {
+  onOpenNotes: (target: CardOpenTarget) => void;
+}
+
+export interface CardInjectorController {
+  updateIndex(items: readonly CharacterNoteIndexItem[]): void;
+  scanNow(): void;
+  destroy(): void;
+}
+
+const BUTTON_CLASS = 'lcn-card-btn';
+const CARD_ATTR = 'data-lcn-card';
+const CARD_LAYOUT_GRID = 'grid';
+const CARD_LAYOUT_LIST = 'list';
+const CARD_LAYOUT_SLOT = 'slot';
+
+const EDIT_BUTTON_SELECTOR = 'button[title="Edit character"]';
+const FAV_BUTTON_SELECTOR = 'button[title="Add to favorites"], button[title="Remove from favorites"]';
+const HOST_ACTION_SLOT_SELECTOR = '[data-spindle-mount="character_browser_card_actions"]';
+
+interface ExtractedHints {
+  name: string | null;
+  creator: string | null;
+}
+
+function getExplicitCharacterId(el: Element | null, cardEl?: Element | null): string | null {
+  const candidates: Element[] = [];
+  if (el) candidates.push(el);
+  if (cardEl) {
+    const slotInside = cardEl.querySelector(HOST_ACTION_SLOT_SELECTOR);
+    if (slotInside) candidates.push(slotInside);
+    candidates.push(cardEl);
+  }
+
+  for (const start of candidates) {
+    let curr: Element | null = start;
+    for (let depth = 0; curr && depth < 5; depth += 1) {
+      const id =
+        curr.getAttribute('data-character-id') ??
+        curr.getAttribute('data-spindle-character-id') ??
+        curr.getAttribute('data-entity-id');
+      if (id && id.trim()) {
+        return id.trim();
+      }
+      curr = curr.parentElement;
+    }
+  }
+  return null;
+}
+
+function extractImageRef(cardEl: Element): { characterId: string | null; imageId: string | null } {
+  const imgs = cardEl.querySelectorAll('img');
+  for (const img of Array.from(imgs)) {
+    const src = img.getAttribute('src') ?? (img as HTMLImageElement).src ?? '';
+    if (!src) continue;
+    const charMatch = src.match(/\/characters\/([^/?#]+)\/avatar/i);
+    if (charMatch?.[1]) {
+      try {
+        return { characterId: decodeURIComponent(charMatch[1]), imageId: null };
+      } catch {
+        return { characterId: charMatch[1], imageId: null };
+      }
+    }
+    const imgMatch = src.match(/\/images\/([^/?#]+)/i);
+    if (imgMatch?.[1]) {
+      try {
+        return { characterId: null, imageId: decodeURIComponent(imgMatch[1]) };
+      } catch {
+        return { characterId: null, imageId: imgMatch[1] };
+      }
+    }
+  }
+  return { characterId: null, imageId: null };
+}
+
+function extractTextHints(cardEl: Element, layout: 'grid' | 'list' | 'slot'): ExtractedHints {
+  const explicitName = cardEl.getAttribute('data-character-name');
+  if (explicitName) {
+    return {
+      name: explicitName.trim() || null,
+      creator: cardEl.getAttribute('data-character-creator')?.trim() || null,
+    };
+  }
+
+  const directDivs = Array.from(cardEl.children).filter((c) => c.tagName === 'DIV');
+  let infoEl: Element | null = null;
+
+  if (layout === 'list') {
+    infoEl =
+      directDivs.find((div) => div.querySelector('span') !== null && !div.querySelector('img')) ??
+      directDivs[1] ??
+      null;
+  } else {
+    infoEl =
+      directDivs.find((div) => !div.querySelector('button') && div.querySelector('span')) ??
+      directDivs[directDivs.length - 1] ??
+      null;
+  }
+
+  if (!infoEl) return { name: null, creator: null };
+
+  const spans = Array.from(infoEl.children).filter((c) => c.tagName === 'SPAN');
+  const rawName = spans[0]?.textContent?.trim() || null;
+  let rawCreator = spans[1]?.textContent?.trim() || null;
+  if (rawCreator && rawCreator.startsWith('by ')) {
+    rawCreator = rawCreator.slice(3).trim() || null;
+  }
+
+  return { name: rawName, creator: rawCreator };
+}
+
+function scoreCandidate(item: CharacterNoteIndexItem, hints: ExtractedHints): number {
+  let score = 0;
+  if (hints.name) {
+    if (item.name === hints.name) score += 10;
+    else if (item.name.toLowerCase() === hints.name.toLowerCase()) score += 6;
+  }
+  if (hints.creator) {
+    if (item.creator === hints.creator) score += 5;
+    else if (item.creator.toLowerCase() === hints.creator.toLowerCase()) score += 3;
+  }
+  return score;
+}
+
+export function createCardInjector(
+  ctx: SpindleFrontendContext,
+  options: CardInjectorOptions,
+): CardInjectorController {
+  let disposed = false;
+  let items: readonly CharacterNoteIndexItem[] = [];
+  let byId = new Map<string, CharacterNoteIndexItem>();
+  let byImageId = new Map<string, CharacterNoteIndexItem[]>();
+  let scheduledHandle: number | null = null;
+  let scheduledKind: 'raf' | 'timeout' | null = null;
+  let observer: MutationObserver | null = null;
+  let slotDecorator: SpindleDomDecoratorHandle | null = null;
+
+  const injectedButtons = new Set<HTMLButtonElement>();
+  const markedCards = new Set<Element>();
+
+  const findDirectChildButton = (container: Element): HTMLButtonElement | null => {
+    for (const child of Array.from(container.children)) {
+      if (child instanceof HTMLButtonElement && child.classList.contains(BUTTON_CLASS)) {
+        return child;
+      }
+    }
+    return null;
+  };
+
+  const resolveForCard = (
+    cardEl: Element,
+    layout: 'grid' | 'list' | 'slot',
+    slotEl?: Element | null,
+  ): { item: CharacterNoteIndexItem | null; target: CardOpenTarget } => {
+    const hints = extractTextHints(cardEl, layout);
+    const explicitId = getExplicitCharacterId(slotEl ?? cardEl, cardEl);
+    if (explicitId) {
+      const item = byId.get(explicitId) ?? null;
+      return {
+        item,
+        target: {
+          characterId: explicitId,
+          nameHint: item?.name ?? hints.name,
+          creatorHint: item?.creator ?? hints.creator,
+        },
+      };
+    }
+
+    const imgRef = extractImageRef(cardEl);
+    if (imgRef.characterId) {
+      const item = byId.get(imgRef.characterId) ?? null;
+      return {
+        item,
+        target: {
+          characterId: imgRef.characterId,
+          nameHint: item?.name ?? hints.name,
+          creatorHint: item?.creator ?? hints.creator,
+        },
+      };
+    }
+
+    if (imgRef.imageId) {
+      const candidates = byImageId.get(imgRef.imageId) ?? [];
+      if (candidates.length === 1) {
+        const item = candidates[0]!;
+        return {
+          item,
+          target: {
+            characterId: item.id,
+            nameHint: item.name,
+            creatorHint: item.creator,
+          },
+        };
+      }
+      if (candidates.length > 1) {
+        let best = candidates[0]!;
+        let bestScore = scoreCandidate(best, hints);
+        for (const candidate of candidates.slice(1)) {
+          const s = scoreCandidate(candidate, hints);
+          if (s > bestScore) {
+            best = candidate;
+            bestScore = s;
+          }
+        }
+        return {
+          item: best,
+          target: {
+            characterId: best.id,
+            nameHint: best.name,
+            creatorHint: best.creator,
+          },
+        };
+      }
+    }
+
+    if (hints.name && items.length > 0) {
+      const exactMatches = items.filter((item) => {
+        if (item.name !== hints.name) return false;
+        if (hints.creator && item.creator) {
+          return item.creator === hints.creator;
+        }
+        return true;
+      });
+      if (exactMatches.length === 1) {
+        const item = exactMatches[0]!;
+        return {
+          item,
+          target: {
+            characterId: item.id,
+            nameHint: item.name,
+            creatorHint: item.creator,
+          },
+        };
+      }
+      const ciMatches = items.filter((item) => {
+        if (item.name.toLowerCase() !== hints.name!.toLowerCase()) return false;
+        if (hints.creator && item.creator) {
+          return item.creator.toLowerCase() === hints.creator.toLowerCase();
+        }
+        return true;
+      });
+      if (ciMatches.length === 1) {
+        const item = ciMatches[0]!;
+        return {
+          item,
+          target: {
+            characterId: item.id,
+            nameHint: item.name,
+            creatorHint: item.creator,
+          },
+        };
+      }
+    }
+
+    return {
+      item: null,
+      target: {
+        characterId: null,
+        nameHint: hints.name,
+        creatorHint: hints.creator,
+      },
+    };
+  };
+
+  const buildButton = (
+    cardEl: Element,
+    layout: 'grid' | 'list' | 'slot',
+    slotEl?: Element | null,
+    hasFavBtn = true,
+  ): HTMLButtonElement => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+
+    const layoutClass =
+      layout === 'list'
+        ? 'lcn-card-btn--list'
+        : layout === 'slot'
+          ? 'lcn-card-btn--slot'
+          : hasFavBtn
+            ? 'lcn-card-btn--grid'
+            : 'lcn-card-btn--grid-edge';
+
+    btn.className = `${BUTTON_CLASS} ${layoutClass}`;
+    btn.setAttribute('aria-label', 'View creator notes');
+    btn.appendChild(createNotesCardIcon(layout === 'list' ? 12 : 13));
+
+    const stopOnly = (e: Event) => {
+      e.stopPropagation();
+    };
+    btn.addEventListener('pointerdown', stopOnly);
+    btn.addEventListener('mousedown', stopOnly);
+    btn.addEventListener('touchstart', stopOnly, { passive: true });
+    btn.addEventListener('keydown', (e: KeyboardEvent) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const resolved = resolveForCard(cardEl, layout, slotEl);
+        options.onOpenNotes(resolved.target);
+      }
+    });
+    btn.addEventListener('click', (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const resolved = resolveForCard(cardEl, layout, slotEl);
+      options.onOpenNotes(resolved.target);
+    });
+
+    injectedButtons.add(btn);
+    return btn;
+  };
+
+  const syncButtonMeta = (
+    btn: HTMLButtonElement,
+    cardEl: Element,
+    layout: 'grid' | 'list' | 'slot',
+    slotEl?: Element | null,
+  ): void => {
+    const { item } = resolveForCard(cardEl, layout, slotEl);
+    if (item) {
+      btn.dataset.lcnCharacterId = item.id;
+      btn.classList.toggle('is-has-notes', item.hasNotes);
+      btn.classList.toggle('is-empty-notes', !item.hasNotes);
+      btn.title = item.hasNotes
+        ? `View creator notes for ${item.name}`
+        : `No creator notes for ${item.name}`;
+    } else {
+      delete btn.dataset.lcnCharacterId;
+      btn.classList.remove('is-has-notes', 'is-empty-notes');
+      btn.title = 'View creator notes';
+    }
+  };
+
+  const decorateCardWithEditButton = (editBtn: Element): void => {
+    if (disposed || !editBtn.isConnected) return;
+    const cardEl = editBtn.closest('[role="button"]');
+    if (!cardEl) return;
+
+    const parent = editBtn.parentElement;
+    if (!parent) return;
+
+    const isListRow = parent === cardEl;
+    const layout: 'grid' | 'list' = isListRow ? 'list' : 'grid';
+    const hasFavBtn = parent.querySelector(FAV_BUTTON_SELECTOR) !== null;
+    const slotEl = cardEl.querySelector(HOST_ACTION_SLOT_SELECTOR);
+
+    // Ensure any flex action slot on the card stays empty so it never adds a side column/line
+    if (slotEl && slotEl !== parent) {
+      const staleSlotBtn = findDirectChildButton(slotEl);
+      if (staleSlotBtn) {
+        staleSlotBtn.remove();
+        injectedButtons.delete(staleSlotBtn);
+      }
+    }
+
+    const attrValue = isListRow ? CARD_LAYOUT_LIST : CARD_LAYOUT_GRID;
+    if (cardEl.getAttribute(CARD_ATTR) !== attrValue) {
+      cardEl.setAttribute(CARD_ATTR, attrValue);
+      markedCards.add(cardEl);
+    }
+
+    let btn = findDirectChildButton(parent);
+    if (!btn) {
+      btn = buildButton(cardEl, layout, slotEl, hasFavBtn);
+      if (isListRow) {
+        parent.insertBefore(btn, editBtn);
+      } else {
+        parent.appendChild(btn);
+      }
+    } else if (!isListRow) {
+      btn.classList.toggle('lcn-card-btn--grid', hasFavBtn);
+      btn.classList.toggle('lcn-card-btn--grid-edge', !hasFavBtn);
+    }
+
+    syncButtonMeta(btn, cardEl, layout, slotEl);
+  };
+
+  const decorateSlotFallback = (slotEl: Element): void => {
+    if (disposed || !slotEl.isConnected) return;
+    const cardEl = slotEl.closest('[role="button"]') ?? slotEl.parentElement ?? slotEl;
+
+    // If this card has an Edit button, decorateCardWithEditButton places the button directly
+    // alongside Edit/Favorite inside the image overlay (grid/single) or row (list), keeping
+    // the external action slot empty so it doesn't reserve a side strip.
+    if (cardEl.querySelector(EDIT_BUTTON_SELECTOR)) {
+      return;
+    }
+
+    // Skip compact favorite pills that lack an Edit button
+    if (cardEl.querySelector(FAV_BUTTON_SELECTOR) && !cardEl.getAttribute('data-character-id')) {
+      return;
+    }
+
+    if (!markedCards.has(cardEl)) {
+      cardEl.setAttribute(CARD_ATTR, CARD_LAYOUT_SLOT);
+      markedCards.add(cardEl);
+    }
+
+    let btn = findDirectChildButton(slotEl);
+    if (!btn) {
+      btn = buildButton(cardEl, 'slot', slotEl, true);
+      slotEl.appendChild(btn);
+    }
+    syncButtonMeta(btn, cardEl, 'slot', slotEl);
+  };
+
+  const scanNow = (): void => {
+    if (disposed) return;
+    if (typeof document === 'undefined' || !document.body) return;
+
+    for (const btn of Array.from(injectedButtons)) {
+      if (!btn.isConnected) {
+        injectedButtons.delete(btn);
+      }
+    }
+    for (const card of Array.from(markedCards)) {
+      if (!card.isConnected) {
+        markedCards.delete(card);
+      }
+    }
+
+    const editBtns = document.querySelectorAll(EDIT_BUTTON_SELECTOR);
+    for (const editBtn of Array.from(editBtns)) {
+      decorateCardWithEditButton(editBtn);
+    }
+
+    const slots = document.querySelectorAll(HOST_ACTION_SLOT_SELECTOR);
+    for (const slot of Array.from(slots)) {
+      decorateSlotFallback(slot);
+    }
+  };
+
+  const scheduleScan = (): void => {
+    if (disposed || scheduledHandle !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      scheduledKind = 'raf';
+      scheduledHandle = requestAnimationFrame(() => {
+        scheduledHandle = null;
+        scheduledKind = null;
+        scanNow();
+      });
+    } else {
+      scheduledKind = 'timeout';
+      scheduledHandle = setTimeout(() => {
+        scheduledHandle = null;
+        scheduledKind = null;
+        scanNow();
+      }, 16) as unknown as number;
+    }
+  };
+
+  if (typeof ctx.registerDomDecorator === 'function') {
+    try {
+      slotDecorator = ctx.registerDomDecorator({
+        target: HOST_ACTION_SLOT_SELECTOR,
+        decorate: (element) => {
+          const cardEl = element.closest('[role="button"]');
+          const editBtn = cardEl?.querySelector(EDIT_BUTTON_SELECTOR);
+          if (editBtn) {
+            decorateCardWithEditButton(editBtn);
+          } else {
+            decorateSlotFallback(element);
+          }
+          return () => {
+            const btn = findDirectChildButton(element);
+            if (btn) {
+              btn.remove();
+              injectedButtons.delete(btn);
+            }
+          };
+        },
+      });
+    } catch {
+      slotDecorator = null;
+    }
+  }
+
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+    observer = new MutationObserver(() => {
+      scheduleScan();
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src', 'data-character-id', 'data-spindle-character-id'],
+    });
+  }
+
+  scanNow();
+
+  return {
+    updateIndex(nextItems) {
+      items = nextItems;
+      byId = new Map();
+      byImageId = new Map();
+      for (const item of items) {
+        byId.set(item.id, item);
+        if (item.imageId) {
+          const list = byImageId.get(item.imageId) ?? [];
+          list.push(item);
+          byImageId.set(item.imageId, list);
+        }
+      }
+      scanNow();
+    },
+
+    scanNow,
+
+    destroy() {
+      if (disposed) return;
+      disposed = true;
+
+      if (scheduledHandle !== null) {
+        if (scheduledKind === 'raf' && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(scheduledHandle);
+        } else {
+          clearTimeout(scheduledHandle);
+        }
+        scheduledHandle = null;
+        scheduledKind = null;
+      }
+
+      observer?.disconnect();
+      observer = null;
+
+      slotDecorator?.destroy();
+      slotDecorator = null;
+
+      for (const btn of injectedButtons) {
+        try {
+          btn.remove();
+        } catch {
+          // Ignore DOM removal errors
+        }
+      }
+      injectedButtons.clear();
+
+      for (const card of markedCards) {
+        try {
+          card.removeAttribute(CARD_ATTR);
+        } catch {
+          // Ignore attribute cleanup errors
+        }
+      }
+      markedCards.clear();
+    },
+  };
+}

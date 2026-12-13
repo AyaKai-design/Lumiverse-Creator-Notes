@@ -1,0 +1,15 @@
+{
+  "version": "1.0.0",
+  "name": "Creator Notes",
+  "identifier": "lumiverse_creator_notes",
+  "author": "Lumiverse Community",
+  "github": "https://github.com/lumiverse-community/lumiverse-creator-notes",
+  "homepage": "https://github.com/lumiverse-community/lumiverse-creator-notes",
+  "description": "View character creator notes in a dedicated tab from a button alongside each card's edit and favorite controls without clicking into the card.",
+  "permissions": [
+    "characters"
+  ],
+  "entry_backend": "dist/backend.js",
+  "entry_frontend": "dist/frontend.js",
+  "minimum_lumiverse_version": "1.0.0"
+}
